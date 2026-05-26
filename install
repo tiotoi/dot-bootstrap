@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# tiotoi/dot-bootstrap — one-shot setup for a new machine.
+#
+# Idempotent. Re-running is safe: it pulls the latest dotfiles, re-runs the
+# symlink installer (no-op if everything is already linked), merges Claude
+# brain hooks into ~/.claude/settings.json only if missing, and re-runs the
+# brain MCP smoke test.
+#
+# Usage:
+#   curl -sSL https://raw.githubusercontent.com/tiotoi/dot-bootstrap/main/install | bash
+#
+# With flags (use `bash -s --`):
+#   curl -sSL https://raw.githubusercontent.com/tiotoi/dot-bootstrap/main/install | bash -s -- --dry-run
+#
+# Flags:
+#   --dry-run            Print what would happen; change nothing.
+#   --no-claude-hooks    Skip wiring brain hooks into ~/.claude/settings.json.
+#   --force              If $DOTFILES_DIR exists but isn't a git repo, back
+#                        it up to .bak and clone fresh.
+#   --help               Show this help.
+#
+# Env overrides:
+#   DOTFILES_REPO   default git@github.com:tiotoi/dotfiles.git
+#   DOTFILES_DIR    default $HOME/dotfiles
+#   BRAIN_SSH_HOST  default lab  (the SSH alias the brain transport will use)
+
+set -euo pipefail
+
+DOTFILES_REPO="${DOTFILES_REPO:-git@github.com:tiotoi/dotfiles.git}"
+DOTFILES_DIR="${DOTFILES_DIR:-$HOME/dotfiles}"
+BRAIN_SSH_HOST="${BRAIN_SSH_HOST:-lab}"
+
+DRY=""
+WIRE_HOOKS=1
+FORCE=""
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run|-n) DRY=1 ;;
+    --no-claude-hooks) WIRE_HOOKS=0 ;;
+    --force) FORCE=1 ;;
+    --help|-h)
+      awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
+      exit 0
+      ;;
+    *) printf 'unknown arg: %s (try --help)\n' "$arg" >&2; exit 2 ;;
+  esac
+done
+
+say()  { printf '%s\n' "$*" >&2; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+run()  {
+  if [ -n "$DRY" ]; then
+    printf '  [dry] %s\n' "$*" >&2
+  else
+    "$@"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 1. Prerequisites
+# ----------------------------------------------------------------------------
+say "== prereqs =="
+for cmd in git ssh python3; do
+  command -v "$cmd" >/dev/null 2>&1 || die "missing prereq: $cmd"
+  say "  ok: $cmd ($(command -v "$cmd"))"
+done
+
+# ----------------------------------------------------------------------------
+# 2. Brain transport check (advisory — install proceeds if it fails)
+# ----------------------------------------------------------------------------
+say "== brain transport check =="
+SSH_OK=0
+if ssh -o BatchMode=yes -o ConnectTimeout=4 "$BRAIN_SSH_HOST" true 2>/dev/null; then
+  say "  ok: ssh $BRAIN_SSH_HOST works"
+  SSH_OK=1
+else
+  warn "cannot ssh to '$BRAIN_SSH_HOST' non-interactively."
+  warn "  brain MCP will be installed but won't work until SSH is fixed."
+  warn "  needed: 'Host $BRAIN_SSH_HOST' in ~/.ssh/config + your key authorized on lab."
+  warn "  override the hostname with BRAIN_SSH_HOST=... in front of this command."
+fi
+
+# ----------------------------------------------------------------------------
+# 3. Clone or update dotfiles
+# ----------------------------------------------------------------------------
+say "== dotfiles ($DOTFILES_DIR) =="
+if [ -d "$DOTFILES_DIR/.git" ]; then
+  say "  exists — pulling latest"
+  run git -C "$DOTFILES_DIR" pull --ff-only
+elif [ -e "$DOTFILES_DIR" ]; then
+  if [ -n "$FORCE" ]; then
+    say "  non-git directory exists; --force given — backing up to ${DOTFILES_DIR}.bak"
+    run mv "$DOTFILES_DIR" "${DOTFILES_DIR}.bak"
+    run git clone "$DOTFILES_REPO" "$DOTFILES_DIR"
+  else
+    die "$DOTFILES_DIR exists but isn't a git repo. Re-run with --force to back it up and clone fresh."
+  fi
+else
+  say "  cloning $DOTFILES_REPO"
+  run git clone "$DOTFILES_REPO" "$DOTFILES_DIR"
+fi
+
+# ----------------------------------------------------------------------------
+# 4. Run the dotfiles installer (symlinks every tracked file into $HOME)
+# ----------------------------------------------------------------------------
+say "== install.sh =="
+if [ -n "$DRY" ]; then
+  run "$DOTFILES_DIR/install.sh" --dry
+else
+  run "$DOTFILES_DIR/install.sh"
+fi
+
+# ----------------------------------------------------------------------------
+# 5. Wire brain hooks into ~/.claude/settings.json (opt-out)
+# ----------------------------------------------------------------------------
+if [ "$WIRE_HOOKS" = "1" ]; then
+  say "== claude hooks =="
+  SETTINGS_FILE="$HOME/.claude/settings.json"
+  if [ -n "$DRY" ]; then
+    say "  [dry] would merge brain SessionStart + Stop hooks into $SETTINGS_FILE"
+  else
+    mkdir -p "$(dirname "$SETTINGS_FILE")"
+    python3 - "$SETTINGS_FILE" <<'PY'
+import json, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+home = str(Path.home())
+session_cmd = f"{home}/.brain/hooks/session_start.py"
+stop_cmd    = f"{home}/.brain/hooks/stop.py"
+
+original_text = path.read_text() if path.exists() else None
+data = {}
+if original_text is not None:
+    try:
+        data = json.loads(original_text)
+    except json.JSONDecodeError as e:
+        sys.exit(f"existing {path} is not valid JSON: {e}")
+
+hooks = data.setdefault("hooks", {})
+
+def has_cmd(entries, cmd):
+    for m in entries:
+        for h in m.get("hooks", []):
+            if h.get("command") == cmd:
+                return True
+    return False
+
+changed = False
+
+ss = hooks.setdefault("SessionStart", [])
+if not has_cmd(ss, session_cmd):
+    ss.append({"matcher": "startup|resume|clear",
+               "hooks": [{"type": "command", "command": session_cmd}]})
+    print(f"  added SessionStart hook -> {session_cmd}")
+    changed = True
+else:
+    print(f"  SessionStart hook already present (no change)")
+
+stop = hooks.setdefault("Stop", [])
+if not has_cmd(stop, stop_cmd):
+    stop.append({"matcher": "",
+                 "hooks": [{"type": "command", "command": stop_cmd}]})
+    print(f"  added Stop hook -> {stop_cmd}")
+    changed = True
+else:
+    print(f"  Stop hook already present (no change)")
+
+if changed:
+    if original_text is not None:
+        bak = path.with_suffix(path.suffix + ".bak")
+        bak.write_text(original_text)
+        print(f"  backed up -> {bak.name}")
+    path.write_text(json.dumps(data, indent=2) + "\n")
+PY
+  fi
+else
+  say "== claude hooks =="
+  say "  skipped (--no-claude-hooks)"
+fi
+
+# ----------------------------------------------------------------------------
+# 6. Smoke test the brain MCP bridge
+# ----------------------------------------------------------------------------
+say "== brain MCP smoke test =="
+if [ -n "$DRY" ]; then
+  say "  [dry] would run: bridge.py initialize"
+elif [ "$SSH_OK" = "1" ]; then
+  BRIDGE="$HOME/.brain/mcp/bridge.py"
+  if [ -x "$BRIDGE" ]; then
+    REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"bootstrap","version":"1"}}}'
+    RESP=$(printf '%s\n' "$REQ" | "$BRIDGE" 2>&1 | head -1 || true)
+    case "$RESP" in
+      *'"result"'*) say "  ok: bridge initialize succeeded" ;;
+      *) warn "bridge initialize returned unexpected response:"
+         warn "    $RESP" ;;
+    esac
+  else
+    warn "bridge.py not executable at $BRIDGE — symlink may have failed"
+  fi
+else
+  say "  skipped (ssh $BRAIN_SSH_HOST not reachable)"
+fi
+
+# ----------------------------------------------------------------------------
+# Done
+# ----------------------------------------------------------------------------
+cat >&2 <<EOF
+
+=========================================
+ bootstrap complete
+=========================================
+ dotfiles: $DOTFILES_DIR
+ next:
+   - open a new Claude Code session: skills + subagents are now available
+   - run 'brain-anchor' inside any project to add the brain MCP to it
+EOF
